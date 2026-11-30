@@ -16,18 +16,52 @@ package cortexdb
 import (
 	"context"
 	"database/sql"
+
+	"github.com/liliang-cn/cortexdb/v2/internal/sqlscope"
 )
+
+// MemoryWrite commits native SaveMemory, UpdateMemory and DeleteMemory calls
+// together with application acknowledgements written through tx. Use the callback
+// context for every participating Memory operation.
+func (db *DB) MemoryWrite(ctx context.Context, apply func(context.Context, *sql.Tx) error) error {
+	if err := db.graph.InitGraphSchema(ctx); err != nil {
+		return err
+	}
+	tx, err := db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ctx = sqlscope.With(ctx, db.SQL(), tx)
+	if err = apply(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (db *DB) memoryTx(ctx context.Context) *sql.Tx {
+	return sqlscope.Tx(ctx, db.SQL())
+}
 
 // exec, query and queryRow run a statement in this DB's placeholder style.
 func (db *DB) exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	if tx := db.memoryTx(ctx); tx != nil {
+		return db.txExec(ctx, tx, q, args...)
+	}
 	return db.SQL().ExecContext(ctx, db.Dialect().Rebind(q), args...)
 }
 
 func (db *DB) query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if tx := db.memoryTx(ctx); tx != nil {
+		return db.txQuery(ctx, tx, q, args...)
+	}
 	return db.SQL().QueryContext(ctx, db.Dialect().Rebind(q), args...)
 }
 
 func (db *DB) queryRow(ctx context.Context, q string, args ...any) *sql.Row {
+	if tx := db.memoryTx(ctx); tx != nil {
+		return db.querierQueryRow(ctx, tx, q, args...)
+	}
 	return db.SQL().QueryRowContext(ctx, db.Dialect().Rebind(q), args...)
 }
 

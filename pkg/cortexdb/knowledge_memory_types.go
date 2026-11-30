@@ -254,6 +254,8 @@ type MemoryRecord struct {
 
 // MemorySaveRequest stores a memory in a dedicated memory bucket.
 type MemorySaveRequest struct {
+	// IndexText derives native mention edges from the current content, replacing its earlier mentions.
+	IndexText  bool           `json:"index_text,omitempty"`
 	MemoryID   string         `json:"memory_id"`
 	UserID     string         `json:"user_id,omitempty"`
 	SessionID  string         `json:"session_id,omitempty"`
@@ -305,6 +307,7 @@ type MemorySaveResponse struct {
 
 // MemoryUpdateRequest updates a memory item.
 type MemoryUpdateRequest struct {
+	IndexText  bool           `json:"index_text,omitempty"`
 	MemoryID   string         `json:"memory_id"`
 	Content    *string        `json:"content,omitempty"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
@@ -420,6 +423,7 @@ type MemorySearchHit struct {
 
 // MemorySearchResponse contains retrieved memories.
 type MemorySearchResponse struct {
+	Eligible int               `json:"eligible,omitempty"`
 	Query    string            `json:"query"`
 	Plan     RetrievalPlan     `json:"plan"`
 	Decision RetrievalDecision `json:"decision"`

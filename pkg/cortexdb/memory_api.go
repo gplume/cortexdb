@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -97,6 +98,18 @@ type memoryRow struct {
 
 // SaveMemory stores a memory record in a resolved memory bucket.
 func (db *DB) SaveMemory(ctx context.Context, req MemorySaveRequest) (*MemorySaveResponse, error) {
+	if db.memoryTx(ctx) != nil && (len(req.Entities) > 0 || len(req.Relations) > 0) {
+		return nil, fmt.Errorf("explicit graph declarations are outside MemoryWrite")
+	}
+	if req.IndexText && db.memoryTx(ctx) == nil {
+		var result *MemorySaveResponse
+		err := db.MemoryWrite(ctx, func(ctx context.Context, _ *sql.Tx) error {
+			var err error
+			result, err = db.SaveMemory(ctx, req)
+			return err
+		})
+		return result, err
+	}
 	if req.MemoryID == "" {
 		return nil, fmt.Errorf("memory_id is required")
 	}
@@ -178,7 +191,12 @@ func (db *DB) SaveMemory(ctx context.Context, req MemorySaveRequest) (*MemorySav
 	if err := db.markMemoriesSuperseded(ctx, req.MemoryID, req.Supersedes); err != nil {
 		return nil, err
 	}
-	if err := db.saveMemoryGraph(ctx, req); err != nil {
+	if req.IndexText {
+		err = db.indexMemoryText(ctx, req.MemoryID, req.Content, grade)
+	} else {
+		err = db.saveMemoryGraph(ctx, req)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &MemorySaveResponse{Memory: row.record, RedactedSecrets: redacted}, nil
@@ -186,6 +204,15 @@ func (db *DB) SaveMemory(ctx context.Context, req MemorySaveRequest) (*MemorySav
 
 // UpdateMemory updates a memory record and refreshes its vector when needed.
 func (db *DB) UpdateMemory(ctx context.Context, req MemoryUpdateRequest) (*MemorySaveResponse, error) {
+	if req.IndexText && db.memoryTx(ctx) == nil {
+		var result *MemorySaveResponse
+		err := db.MemoryWrite(ctx, func(ctx context.Context, _ *sql.Tx) error {
+			var err error
+			result, err = db.UpdateMemory(ctx, req)
+			return err
+		})
+		return result, err
+	}
 	if req.MemoryID == "" {
 		return nil, fmt.Errorf("memory_id is required")
 	}
@@ -264,12 +291,13 @@ func (db *DB) UpdateMemory(ctx context.Context, req MemoryUpdateRequest) (*Memor
 		return nil, err
 	}
 	// A memory with a graph node keeps the node's text and grade with it.
-	if updated.record.Content != row.record.Content || updated.record.Grade != row.record.Grade {
-		nodeID := memoryGraphNodeID(req.MemoryID)
-		if node, err := db.graph.GetNode(ctx, nodeID); err == nil && node != nil {
-			if err := db.upsertMemoryNode(ctx, db.GraphRAGTools(), nodeID, updated.record.Content, updated.record.Grade); err != nil {
-				return nil, err
-			}
+	if req.IndexText {
+		if err := db.indexMemoryText(ctx, req.MemoryID, content, grade); err != nil {
+			return nil, err
+		}
+	} else if updated.record.Content != row.record.Content || updated.record.Grade != row.record.Grade {
+		if err := db.refreshExistingMemoryNode(ctx, updated.record); err != nil {
+			return nil, err
 		}
 	}
 	return &MemorySaveResponse{Memory: updated.record, RedactedSecrets: redacted}, nil
@@ -351,8 +379,25 @@ func (db *DB) SearchMemory(ctx context.Context, req MemorySearchRequest) (*Memor
 
 // RecallMemory ranks the current memories for a read-only consumer. It omits
 // supersession history and does not update recall counters on the returned rows.
-func (db *DB) RecallMemory(ctx context.Context, req MemorySearchRequest) (*MemorySearchResponse, error) {
-	return db.searchMemory(ctx, req, false)
+type RecallOptions struct {
+	IncludeProposed bool
+	IncludeHistory  bool
+	VectorSpace     string
+}
+type memoryRecallKey struct{}
+
+func (db *DB) RecallMemory(ctx context.Context, req MemorySearchRequest, opts ...RecallOptions) (*MemorySearchResponse, error) {
+	var opt RecallOptions
+	if len(opts) > 1 {
+		return nil, fmt.Errorf("expected at most one recall configuration")
+	}
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if _, confined := callerScopeOf(ctx); confined && (opt.IncludeProposed || opt.IncludeHistory) {
+		return nil, fmt.Errorf("history requires an unconfined administrative reader")
+	}
+	return db.searchMemory(context.WithValue(ctx, memoryRecallKey{}, opt), req, false)
 }
 
 // searchMemory is SearchMemory with the recall counters optional: the PPR
@@ -427,6 +472,10 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 			return nil, fmt.Errorf("load eligible memories: %w", err)
 		}
 	}
+	eligible := memoryset.From(ctx).Len()
+	if req.TopK <= 0 && !recordRecalls {
+		req.TopK = max(1, eligible)
+	}
 	if req.TopK <= 0 {
 		req.TopK = 5
 	}
@@ -444,7 +493,7 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 		}
 		decision := resolution.Decision
 		decision.Reason = reason
-		return &MemorySearchResponse{
+		return &MemorySearchResponse{Eligible: eligible,
 			Query:    resolution.Plan.Query,
 			Plan:     resolution.Plan,
 			Decision: decision,
@@ -470,12 +519,14 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 		err  error
 	}
 	lexical := make(chan lexicalResult, 1)
-	go func() {
+	var lexicalWork sync.WaitGroup
+	defer lexicalWork.Wait()
+	lexicalWork.Go(func() {
 		doneLexical := observability.Time(ctx, "lexical")
 		hits, err := db.searchMemoryLexical(ctx, bucketID, resolution.Plan.Query, resolution.Plan.Keywords, resolution.Plan.AlternateQueries, req.TopK)
 		doneLexical()
 		lexical <- lexicalResult{hits, err}
-	}()
+	})
 
 	var semanticHits []MemorySearchHit
 	if db.HasEmbedder() && resolution.Decision.EffectiveMode == RetrievalModeAuto {
@@ -504,6 +555,17 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 			// recency should be able to lift into view.
 			doneVector := observability.Time(ctx, "vector")
 			scored, searchErr := db.store.SearchChatHistoryScored(ctx, queryVec, bucketID, req.TopK*4)
+			if searchErr == nil {
+				more, e := db.transientMemoryScores(ctx, queryVec)
+				if e != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					degraded = addDegraded(degraded, fmt.Sprintf("Could not embed %d eligible memories in the active space: %v", memoryset.From(ctx).MissingVectors(), e))
+				} else {
+					scored = append(scored, more...)
+				}
+			}
 			doneVector()
 			if searchErr != nil {
 				slog.Warn("cortexdb: memory semantic search fallback to lexical", observability.LogArgs(ctx, "err", searchErr)...)
@@ -526,7 +588,11 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 						ex.dropped(explainMemory, dropMemorySemanticFloor, sm.Message.ID, sm.Score, floor)
 						continue
 					}
-					record := memoryRecordFromMessage(bucketID, "", sm.Message)
+					owner := ""
+					if scope == MemoryScopeUser {
+						owner = userID
+					}
+					record := memoryRecordFromMessage(bucketID, owner, sm.Message)
 					if by := db.memoryFilteredBy(ctx, record); by != "" {
 						ex.dropped(explainMemory, by, record.ID, sm.Score, 0)
 						continue
@@ -565,7 +631,7 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 			if recordRecalls {
 				db.recordMemoryRecalls(ctx, graphHits)
 			}
-			return &MemorySearchResponse{
+			return &MemorySearchResponse{Eligible: eligible,
 				Query:    resolution.Plan.Query,
 				Plan:     resolution.Plan,
 				Decision: resolution.Decision,
@@ -611,7 +677,7 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 	if recordRecalls {
 		db.recordMemoryRecalls(ctx, hits)
 	}
-	return &MemorySearchResponse{
+	return &MemorySearchResponse{Eligible: eligible,
 		Query:         resolution.Plan.Query,
 		Plan:          resolution.Plan,
 		Decision:      resolution.Decision,
@@ -631,14 +697,15 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 // replaced after it was still current then.
 func (db *DB) memoryFilteredBy(ctx context.Context, record MemoryRecord) string {
 	at := memoryAsOf(ctx)
+	opt, _ := ctx.Value(memoryRecallKey{}).(RecallOptions)
 	switch {
 	case memorySavedAfter(record, at):
 		return dropAfterAsOf
 	case memoryExpiredAsOf(record, at):
 		return dropExpired
-	case memorySupersededAsOf(record, at):
+	case !opt.IncludeHistory && memorySupersededAsOf(record, at):
 		return dropSuperseded
-	case db.memoryUnreviewed(record):
+	case !opt.IncludeHistory && !(opt.IncludeProposed && record.ReviewStatus == ReviewProposed) && db.memoryUnreviewed(record):
 		return dropUnreviewed
 	case belowMinGrade(ctx, record.Grade):
 		return dropBelowMinGrade
@@ -736,6 +803,16 @@ func (db *DB) DeleteMemory(ctx context.Context, req MemoryDeleteRequest) (*Memor
 	// RetractNodes archives before it deletes, so the node stays readable
 	// as of before the delete, and a memory that never had a node costs one
 	// no-op statement.
+	if tx := db.memoryTx(ctx); tx != nil {
+		result, err := db.graph.ExecuteBatchTx(ctx, tx, &graph.BatchGraphOperation{NodeDeletes: []string{memoryGraphNodeID(req.MemoryID)}})
+		if err != nil {
+			return nil, err
+		}
+		if err = result.Err(); err != nil {
+			return nil, err
+		}
+		return &MemoryDeleteResponse{MemoryID: req.MemoryID, Deleted: true, GraphNodeRetracted: result.SuccessCount > 0}, nil
+	}
 	nodes, _, err := db.graph.RetractNodes(graph.WithInvalidation(ctx,
 		graph.Invalidation{Reason: graph.ReasonRetracted, Producer: producerMemoryDelete}),
 		[]string{memoryGraphNodeID(req.MemoryID)})
@@ -1119,6 +1196,7 @@ func applyMemoryMetadata(record *MemoryRecord) {
 			record.ExpiresAt = &parsed
 		}
 	}
+	record.SupersededBy, _ = stringFromAny(record.Metadata["superseded_by"])
 	record.ReviewStatus, _ = stringFromAny(record.Metadata[reviewStatusKey])
 	record.ReviewedBy, _ = stringFromAny(record.Metadata[reviewedByKey])
 	grade, _ := stringFromAny(record.Metadata[KeyGrade])
@@ -1233,6 +1311,39 @@ func (db *DB) upsertMemoryNode(ctx context.Context, tools *GraphRAGToolbox, node
 		return fmt.Errorf("save memory node: %w", err)
 	}
 	return nil
+}
+
+// A plain update preserves the existing graph attachment, if any.
+func (db *DB) refreshExistingMemoryNode(ctx context.Context, record MemoryRecord) error {
+	id := memoryGraphNodeID(record.ID)
+	tx := db.memoryTx(ctx)
+	if tx == nil {
+		if node, err := db.graph.GetNode(ctx, id); err == nil && node != nil {
+			return db.upsertMemoryNode(ctx, db.GraphRAGTools(), id, record.Content, record.Grade)
+		}
+		return nil
+	}
+	var exists bool
+	if err := db.queryRow(ctx, "SELECT EXISTS(SELECT 1 FROM graph_nodes WHERE id=?)", id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	node, err := db.graph.GetNode(graph.WithReadTx(ctx, tx), id)
+	if err != nil {
+		return err
+	}
+	node.Content = record.Content
+	node.Properties = memoryNodeProperties(record.Grade)
+	if len(node.Vector) > 0 {
+		node.Vector = lexicalVectorForText(record.Content, len(node.Vector))
+	}
+	result, err := db.graph.ExecuteBatchTx(ctx, tx, &graph.BatchGraphOperation{NodeUpserts: []*graph.GraphNode{node}})
+	if err != nil {
+		return err
+	}
+	return result.Err()
 }
 
 // memoryNodeProperties are a memory node's properties: the mark, and its
@@ -1838,3 +1949,50 @@ func memoryGraphQuery(d sqldialect.Dialect, nodeIDs []string) (string, []any) {
 // memoryGraphNodeEnd is the first id after every id that begins with
 // memoryGraphNodePrefix: its last byte, ':', raised by one.
 const memoryGraphNodeEnd = "memory;"
+
+// indexMemoryText updates mentions in the same transaction as the memory.
+// Shared entity nodes retain any declarations and metadata that predate this text.
+func (db *DB) indexMemoryText(ctx context.Context, id, content, grade string) error {
+	tx := db.memoryTx(ctx)
+	node := memoryGraphNodeID(id)
+	ops := graph.BatchGraphOperation{NodeUpserts: []*graph.GraphNode{{ID: node, NodeType: "memory", Content: content, Properties: memoryNodeProperties(grade)}}}
+	prior := map[string]bool{}
+	rows, err := db.query(ctx, "SELECT id FROM graph_edges WHERE from_node_id=? AND edge_type='mentions'", node)
+	if err != nil {
+		return err
+	}
+	if err = eachRow(rows, func() error {
+		var id string
+		if e := rows.Scan(&id); e != nil {
+			return e
+		}
+		prior[id] = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, entity := range extractCorpusEntities(content) {
+		key := EntityNodeID(entity.Name)
+		var exists int
+		if err := db.queryRow(ctx, "SELECT COUNT(*) FROM graph_nodes WHERE id=?", key).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			ops.NodeUpserts = append(ops.NodeUpserts, &graph.GraphNode{ID: key, NodeType: entity.Type, Content: entity.Name, Properties: map[string]any{"name": entity.Name, "type": entity.Type}})
+		}
+		edge := "edge:mention:" + node + ":" + key
+		if prior[edge] {
+			delete(prior, edge)
+			continue
+		}
+		ops.EdgeUpserts = append(ops.EdgeUpserts, &graph.GraphEdge{ID: edge, FromNodeID: node, ToNodeID: key, EdgeType: "mentions", Weight: 1})
+	}
+	for key := range prior {
+		ops.EdgeDeletes = append(ops.EdgeDeletes, key)
+	}
+	result, err := db.graph.ExecuteBatchTx(ctx, tx, &ops)
+	if err != nil {
+		return err
+	}
+	return result.Err()
+}

@@ -16,10 +16,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
+	"github.com/liliang-cn/cortexdb/v2/internal/sqlscope"
 )
 
 // CreateSession creates a new chat session.
@@ -32,7 +34,7 @@ func (s *PostgresStore) CreateSession(ctx context.Context, session *Session) err
 	}
 	metadataJSON, _ := json.Marshal(session.Metadata)
 
-	_, err := s.db.ExecContext(ctx, `
+	_, err := sqlscope.Handle(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, metadata, created_at, updated_at)
 		VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
 		session.ID, session.UserID, string(metadataJSON))
@@ -50,7 +52,7 @@ func (s *PostgresStore) GetSession(ctx context.Context, id string) (*Session, er
 		userID       sql.NullString
 		metadataJSON []byte
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := sqlscope.Handle(ctx, s.db).QueryRowContext(ctx, `
 		SELECT id, user_id, metadata, created_at, updated_at
 		FROM sessions WHERE id = $1`, id).
 		Scan(&sess.ID, &userID, &metadataJSON, &sess.CreatedAt, &sess.UpdatedAt)
@@ -174,7 +176,7 @@ func (s *PostgresStore) searchChatHistoryScored(ctx context.Context, queryVec []
 	where := ""
 	order := "vector <=> $1, created_at"
 	args := []any{PgVectorLiteral(queryVec), sessionID, limit}
-	if pop := memoryset.From(ctx); pop != nil {
+	if pop := memoryset.Vectors(ctx); pop != nil {
 		// The ranked set must be exact even when the table has an ANN index.
 		order = "(vector <=> $1) + 0, created_at, id"
 		where = " AND id IN (SELECT jsonb_array_elements_text($4::jsonb))"

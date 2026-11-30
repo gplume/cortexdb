@@ -71,20 +71,22 @@ func (db *DB) withPPRScope(ctx context.Context, collection string, filters *Retr
 }
 
 func (s *pprScope) withMemories(ctx context.Context, bucket string) (context.Context, error) {
-	var ids []string
+	var ids, vectors []string
+	opt, _ := ctx.Value(memoryRecallKey{}).(RecallOptions)
 	db := s.db
 	permitted, err := db.memoryReadPermitted(ctx, bucket)
 	if err != nil || !permitted {
 		return ctx, err
 	}
-	rows, err := db.query(ctx, "SELECT id, metadata, created_at FROM messages WHERE session_id=?", bucket)
+	rows, err := db.query(ctx, "SELECT id, metadata, created_at, vector IS NOT NULL FROM messages WHERE session_id=?", bucket)
 	if err != nil {
 		return ctx, err
 	}
 	err = eachRow(rows, func() error {
 		var r MemoryRecord
 		var raw []byte
-		if err := rows.Scan(&r.ID, &raw, &r.CreatedAt); err != nil {
+		var hasVector bool
+		if err := rows.Scan(&r.ID, &raw, &r.CreatedAt, &hasVector); err != nil {
 			return err
 		}
 		if len(raw) > 0 {
@@ -97,10 +99,17 @@ func (s *pprScope) withMemories(ctx context.Context, bucket string) (context.Con
 			s.passages[memoryGraphNodeID(r.ID)] = true
 			s.memoryPassages++
 			ids = append(ids, r.ID)
+			if hasVector && r.Metadata["vector_space"] == opt.VectorSpace {
+				vectors = append(vectors, r.ID)
+			}
 		}
 		return nil
 	})
-	return memoryset.With(ctx, ids), err
+	ctx = memoryset.With(ctx, ids)
+	if opt.VectorSpace != "" {
+		ctx = memoryset.WithVectors(ctx, vectors)
+	}
+	return ctx, err
 }
 
 func (s *pprScope) loadChunks(ctx context.Context, collection string, filters *RetrievalFilters, batch []string) error {

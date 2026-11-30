@@ -5,12 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/liliang-cn/cortexdb/v2/internal/encoding"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
+	"github.com/liliang-cn/cortexdb/v2/internal/sqlscope"
 )
 
 // Session represents a chat session or conversation thread
@@ -48,7 +49,7 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *Session) error
 		INSERT INTO sessions (id, user_id, metadata, created_at, updated_at)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 	`
-	_, err := s.db.ExecContext(ctx, query, session.ID, session.UserID, metadataJSON)
+	_, err := sqlscope.Handle(ctx, s.db).ExecContext(ctx, query, session.ID, session.UserID, metadataJSON)
 	return err
 }
 
@@ -60,7 +61,7 @@ func (s *SQLiteStore) GetSession(ctx context.Context, id string) (*Session, erro
 	var sess Session
 	var metadataJSON []byte
 
-	err := s.db.QueryRowContext(ctx, "SELECT id, user_id, metadata, created_at, updated_at FROM sessions WHERE id = ?", id).
+	err := sqlscope.Handle(ctx, s.db).QueryRowContext(ctx, "SELECT id, user_id, metadata, created_at, updated_at FROM sessions WHERE id = ?", id).
 		Scan(&sess.ID, &sess.UserID, &metadataJSON, &sess.CreatedAt, &sess.UpdatedAt)
 
 	if err == sql.ErrNoRows {
@@ -190,7 +191,7 @@ func (s *SQLiteStore) SearchChatHistoryScored(ctx context.Context, queryVec []fl
 		vector []float32
 		score  float64
 	}
-	population := memoryset.From(ctx)
+	population := memoryset.Vectors(ctx)
 	candidates := make([]candidate, 0, len(ids))
 	for i, id := range ids {
 		if population != nil && !population.Contains(id) {

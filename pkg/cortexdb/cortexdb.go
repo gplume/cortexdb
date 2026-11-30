@@ -19,6 +19,7 @@ import (
 
 // DB represents a SQLite vector database instance
 type DB struct {
+	memoryVectors transientMemoryVectors
 	// store is an interface, not *core.SQLiteStore, which is what lets a brain
 	// live on PostgreSQL. BrainStore names the surface DB actually reaches for
 	// — Store plus documents, sessions, the raw handle and the dimension
