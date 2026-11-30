@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 )
 
 // Close closes the database connection and releases resources
@@ -33,17 +34,19 @@ func (s *SQLiteStore) Close() error {
 
 	s.closed = true
 
+	var err error
 	if s.db != nil {
 		// One last fold of the write-ahead log, before the pool goes away. A clean shutdown should
 		// leave a database and nothing beside it; SQLite only deletes the log when the last
 		// connection closes, and only if it managed to check-point it first.
 		s.checkpointWALLocked(context.Background())
-		if err := s.db.Close(); err != nil {
-			return err
-		}
+		err = s.db.Close()
 	}
 
+	if s.memoryAnchor != nil {
+		err = errors.Join(err, s.memoryAnchor.Close())
+	}
 	s.logger.Info("database connection closed")
 
-	return nil
+	return err
 }

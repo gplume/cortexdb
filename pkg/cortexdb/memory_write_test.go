@@ -82,3 +82,30 @@ func checkMemoryWrite(t *testing.T, db *DB) {
 	}
 
 }
+
+func TestPrivateMemorySurvivesPoolReplacement(t *testing.T) {
+	db, err := Open(DefaultConfig(":memory:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SQL().SetMaxOpenConns(1)
+	db.SQL().SetMaxIdleConns(0)
+	ctx := t.Context()
+	req := MemorySaveRequest{MemoryID: "kept", Scope: MemoryScopeUser, UserID: "owner", Content: "Retain across connections.", IndexText: true}
+	if _, err := db.SaveMemory(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.GetMemory(ctx, MemoryGetRequest{MemoryID: req.MemoryID})
+	if err != nil || result.Memory.Content != req.Content {
+		t.Fatal(result, err)
+	}
+	separate, err := Open(DefaultConfig(":memory:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer separate.Close()
+	if _, err := separate.GetMemory(ctx, MemoryGetRequest{MemoryID: req.MemoryID}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal(err)
+	}
+}

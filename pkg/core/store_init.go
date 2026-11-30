@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
 	"fmt"
 	"log"
 	"math"
@@ -14,7 +16,7 @@ import (
 )
 
 // Init initializes the SQLite database and creates necessary tables
-func (s *SQLiteStore) Init(ctx context.Context) error {
+func (s *SQLiteStore) Init(ctx context.Context) (initErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -52,6 +54,26 @@ func (s *SQLiteStore) Init(ctx context.Context) error {
 	db, err := openQueuedSQLite(dsn, s.config.Path)
 	if err != nil {
 		return wrapError("init", fmt.Errorf("failed to open database: %w", err))
+	}
+
+	if s.config.Path == ":memory:" {
+		// A cancelled SQLite statement can retire its connection. Keep a separate
+		// idle handle for the store lifetime, independent of the working pool.
+		anchor, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			db.Close()
+			return wrapError("open in-memory database", err)
+		}
+		defer func() {
+			if initErr != nil {
+				anchor.Close()
+				db.Close()
+			}
+		}()
+		if err := anchor.PingContext(ctx); err != nil {
+			return wrapError("open in-memory database", err)
+		}
+		s.memoryAnchor = anchor
 	}
 
 	// Configure connection pool with sensible defaults
@@ -341,7 +363,12 @@ func sqliteDSN(path string, r ResourceConfig) string {
 	if r.TempStoreFile {
 		tempStore = "FILE"
 	}
-	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-%d)&_pragma=foreign_keys(ON)&_pragma=temp_store(%s)", path, cacheKiB, tempStore)
+	separator := "?"
+	if path == ":memory:" {
+		path = "file:cortex-" + rand.Text() + "?mode=memory&cache=shared"
+		separator = "&"
+	}
+	dsn := fmt.Sprintf("%s%s_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-%d)&_pragma=foreign_keys(ON)&_pragma=temp_store(%s)", path, separator, cacheKiB, tempStore)
 	if r.MmapSizeMiB > 0 {
 		dsn += fmt.Sprintf("&_pragma=mmap_size(%d)", int64(r.MmapSizeMiB)<<20)
 	}

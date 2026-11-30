@@ -22,6 +22,7 @@ type SQLiteStore struct {
 	savedMutations atomic.Uint64
 	saveTimer      *time.Timer // Timer for periodic saves
 	db             *sql.DB
+	memoryAnchor   *sql.DB // Keeps a private in-memory database alive across pooled connection replacement.
 	config         Config
 	mu             sync.RWMutex
 	// syncTail is the last place reserved in the order of the index syncs
