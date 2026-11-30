@@ -216,7 +216,8 @@ func (db *DB) memoryVariantWords(ctx context.Context, bucketID string, alternate
 
 func (db *DB) memoryVariantWordsUpTo(ctx context.Context, bucketID string, alternateQueries []string, limit int) variantWords {
 	return db.memoVariantWords(ctx, "memory\x00"+bucketID, alternateQueries, func(orQuery string) ([]string, error) {
-		querySQL, args := variantMatchSQL(db.Dialect(), orQuery, "messages_fts", "messages a", "", "a.session_id = ?", []any{bucketID}, limit)
+		where, scopeArgs := memoryPopulationFilter(ctx, db.Dialect(), "a.id", "a.session_id = ?", []any{bucketID})
+		querySQL, args := variantMatchSQL(db.Dialect(), orQuery, "messages_fts", "messages a", "", where, scopeArgs, limit)
 		return db.variantMatch(ctx, querySQL, args)
 	})
 }

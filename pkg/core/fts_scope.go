@@ -12,6 +12,15 @@ import (
 // highlight inserts two bytes per matched span. Subtracting the original byte
 // length also works when the source contains the marker, or non-ASCII text.
 func SQLiteScopedFTSRanking(ids, query, match string) (string, []any) {
+	return sqliteScopedFTSRanking("embeddings", "chunks_fts", ids, query, match)
+}
+
+// SQLiteScopedMemoryRanking computes lexical scores within the eligible memory population.
+func SQLiteScopedMemoryRanking(ids, query string) (string, []any) {
+	return sqliteScopedFTSRanking("messages", "messages_fts", ids, query, query)
+}
+
+func sqliteScopedFTSRanking(table, index, ids, query, match string) (string, []any) {
 	var terms []string
 	for _, term := range indexableTerms(query) {
 		// Uppercase operators in an FTS expression connect its phrases.
@@ -22,7 +31,7 @@ func SQLiteScopedFTSRanking(ids, query, match string) (string, []any) {
 	}
 	encoded, _ := json.Marshal(terms)
 	sql := `WITH corpus AS MATERIALIZED (
-     SELECT e.rowid AS rid, length(e.content) AS size FROM embeddings e
+     SELECT e.rowid AS rid, length(e.content) AS size FROM ` + table + ` e
      JOIN json_each(?) eligible ON e.id=eligible.value
  ), stats AS (SELECT COUNT(*) AS n, AVG(size) AS avgsize FROM corpus),
  occurrences AS MATERIALIZED (
@@ -36,5 +45,5 @@ func SQLiteScopedFTSRanking(ids, query, match string) (string, []any) {
  FROM matched m JOIN corpus c USING(rid) CROSS JOIN stats
  LEFT JOIN occurrences o USING(rid) LEFT JOIN freq USING(term)
  GROUP BY c.rid ORDER BY score,c.rid LIMIT ?`
-	return strings.ReplaceAll(sql, "FTS", CJKAwareIndex("chunks_fts", query)), []any{ids, string(encoded), match}
+	return strings.ReplaceAll(sql, "FTS", CJKAwareIndex(index, query)), []any{ids, string(encoded), match}
 }

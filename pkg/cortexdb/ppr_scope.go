@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"maps"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/liliang-cn/cortexdb/v2/internal/chunkset"
+
 	"github.com/liliang-cn/cortexdb/v2/pkg/graph"
 )
 
@@ -59,24 +61,27 @@ func (db *DB) withPPRScope(ctx context.Context, collection string, filters *Retr
 	}
 	ctx = chunkset.With(ctx, slices.Sorted(maps.Keys(s.passages)))
 	if bucket != "" {
-		if err := s.loadMemories(ctx, bucket); err != nil {
+		var err error
+		ctx, err = s.withMemories(ctx, bucket)
+		if err != nil {
 			return ctx, fmt.Errorf("load eligible PPR memories: %w", err)
 		}
 	}
 	return context.WithValue(ctx, pprScopeKey{}, s), nil
 }
 
-func (s *pprScope) loadMemories(ctx context.Context, bucket string) error {
+func (s *pprScope) withMemories(ctx context.Context, bucket string) (context.Context, error) {
+	var ids []string
 	db := s.db
 	permitted, err := db.memoryReadPermitted(ctx, bucket)
 	if err != nil || !permitted {
-		return err
+		return ctx, err
 	}
 	rows, err := db.query(ctx, "SELECT id, metadata, created_at FROM messages WHERE session_id=?", bucket)
 	if err != nil {
-		return err
+		return ctx, err
 	}
-	return eachRow(rows, func() error {
+	err = eachRow(rows, func() error {
 		var r MemoryRecord
 		var raw []byte
 		if err := rows.Scan(&r.ID, &raw, &r.CreatedAt); err != nil {
@@ -88,12 +93,14 @@ func (s *pprScope) loadMemories(ctx context.Context, bucket string) error {
 			}
 		}
 		applyMemoryMetadata(&r)
-		if db.memoryFilteredBy(ctx, r) == "" {
+		if db.memoryKept(ctx, r) {
 			s.passages[memoryGraphNodeID(r.ID)] = true
 			s.memoryPassages++
+			ids = append(ids, r.ID)
 		}
 		return nil
 	})
+	return memoryset.With(ctx, ids), err
 }
 
 func (s *pprScope) loadChunks(ctx context.Context, collection string, filters *RetrievalFilters, batch []string) error {

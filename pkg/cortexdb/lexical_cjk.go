@@ -344,13 +344,14 @@ func (db *DB) searchMemoryCJK(ctx context.Context, bucketID, query string, stats
 	}
 
 	like, likeArgs := cjkLikeClause("m.content", q.terms)
-	args := append([]any{bucketID}, likeArgs...)
+	where, scopeArgs := memoryPopulationFilter(ctx, db.Dialect(), "m.id", "m.session_id = ?", []any{bucketID})
+	args := append(scopeArgs, likeArgs...)
 	args = append(args, cjkMaxCandidates)
 	rows, err := db.query(ctx, `
 		SELECT m.id, m.session_id, s.user_id, m.role, m.content, m.metadata, m.created_at
 		FROM messages m
 		JOIN sessions s ON s.id = m.session_id
-		WHERE m.session_id = ? AND `+like+`
+		WHERE `+where+` AND `+like+`
 		ORDER BY m.id
 		LIMIT ?`, args...)
 	if err != nil {

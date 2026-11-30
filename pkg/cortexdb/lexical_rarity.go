@@ -3,6 +3,7 @@ package cortexdb
 import (
 	"context"
 	"fmt"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"math"
 	"strings"
 	"unicode"
@@ -601,7 +602,15 @@ func (db *DB) scanCorpusStats(ctx context.Context, column, from, where string, w
 // given. The CJK bigrams of a question are not among them: the bigram path
 // counts those over its candidates (see searchMemoryCJK).
 func (db *DB) memoryBucketStatsFor(ctx context.Context, bucketID string, patterns []string) (memoryBucketStats, error) {
-	return db.scanCorpusStats(ctx, "content", "messages", "session_id = ?", []any{bucketID}, patterns)
+	where, args := memoryPopulationFilter(ctx, db.Dialect(), "id", "session_id = ?", []any{bucketID})
+	return db.scanCorpusStats(ctx, "content", "messages", where, args, patterns)
+}
+
+func memoryPopulationFilter(ctx context.Context, d sqldialect.Dialect, column, where string, args []any) (string, []any) {
+	if pop := memoryset.From(ctx); pop != nil {
+		return where + " AND " + chunkset.Predicate(d.Kind(), column), append(args, pop.JSON())
+	}
+	return where, args
 }
 
 // chunkRarityScorer weighs q against the knowledge chunks of a collection, or

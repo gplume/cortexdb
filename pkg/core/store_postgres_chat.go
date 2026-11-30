@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"strconv"
 	"strings"
 	"time"
@@ -170,17 +171,25 @@ func (s *PostgresStore) searchChatHistoryScored(ctx context.Context, queryVec []
 		return []ScoredMessage{}, nil
 	}
 
+	where := ""
+	order := "vector <=> $1, created_at"
+	args := []any{PgVectorLiteral(queryVec), sessionID, limit}
+	if pop := memoryset.From(ctx); pop != nil {
+		// The ranked set must be exact even when the table has an ANN index.
+		order = "(vector <=> $1) + 0, created_at, id"
+		where = " AND id IN (SELECT jsonb_array_elements_text($4::jsonb))"
+		args = append(args, pop.JSON())
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, session_id, role, content, vector, metadata, created_at,
 		       1 - (vector <=> $1) AS score
 		FROM messages
-		WHERE session_id = $2 AND vector IS NOT NULL
+		WHERE session_id = $2 AND vector IS NOT NULL`+where+`
 		-- created_at breaks ties so a tied pair does not come back in a
 		-- different order on every call. SQLite's tie order is insertion
 		-- order, which is what this reproduces.
-		ORDER BY vector <=> $1, created_at
-		LIMIT $3`,
-		PgVectorLiteral(queryVec), sessionID, limit)
+		ORDER BY `+order+`
+		LIMIT $3`, args...)
 	if err != nil {
 		return nil, err
 	}

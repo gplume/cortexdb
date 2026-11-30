@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"log/slog"
 	"math"
 	"os"
@@ -348,6 +349,12 @@ func (db *DB) SearchMemory(ctx context.Context, req MemorySearchRequest) (*Memor
 	return db.searchMemoryShared(ctx, req)
 }
 
+// RecallMemory ranks the current memories for a read-only consumer. It omits
+// supersession history and does not update recall counters on the returned rows.
+func (db *DB) RecallMemory(ctx context.Context, req MemorySearchRequest) (*MemorySearchResponse, error) {
+	return db.searchMemory(ctx, req, false)
+}
+
 // searchMemory is SearchMemory with the recall counters optional: the PPR
 // path runs it as a first stage over a wide pool, and a memory that was only
 // a candidate there was not recalled.
@@ -411,6 +418,13 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 		ctx, err = db.withPPRScope(ctx, applyRetrievalPlanCollection("", filters), filters, bucketID)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if memoryset.From(ctx) == nil {
+		s := &pprScope{db: db, passages: map[string]bool{}}
+		ctx, err = s.withMemories(ctx, bucketID)
+		if err != nil {
+			return nil, fmt.Errorf("load eligible memories: %w", err)
 		}
 	}
 	if req.TopK <= 0 {
@@ -910,7 +924,7 @@ func (db *DB) searchMemoryLexical(ctx context.Context, bucketID, query string, k
 	pool := max(topK*memoryLexicalPoolFactor, memoryLexicalPoolMin)
 
 	for idx, searchQuery := range queries {
-		lexSQL, lexArgs := memoryLexicalQuery(db.Dialect(), searchQuery, bucketID, pool)
+		lexSQL, lexArgs := memoryLexicalQuery(ctx, db.Dialect(), searchQuery, bucketID, pool)
 		rows, err := db.query(ctx, lexSQL, lexArgs...)
 		if err != nil {
 			if firstErr == nil {
@@ -1278,7 +1292,7 @@ func (db *DB) searchMemoryGraph(ctx context.Context, bucketID string, entityName
 			_ = rows.Close()
 			return nil, fmt.Errorf("scan memory graph hit: %w", err)
 		}
-		if memoryID, ok := memoryIDFromGraphNode(nodeID); ok {
+		if memoryID, ok := memoryIDFromGraphNode(nodeID); ok && (memoryset.From(ctx) == nil || memoryset.From(ctx).Contains(memoryID)) {
 			candidates = append(candidates, candidate{memoryID: memoryID, mentions: mentions})
 		}
 	}
@@ -1713,8 +1727,13 @@ func (db *DB) recordMemoryRecallsTimes(ctx context.Context, hits []MemorySearchH
 // virtual table that does not exist there and a MATCH operator PostgreSQL does
 // not have. Every memory search, and every recall that reads memory, failed
 // with a bare "syntax error at or near MATCH".
-func memoryLexicalQuery(d sqldialect.Dialect, query, bucketID string, limit int) (string, []any) {
+func memoryLexicalQuery(ctx context.Context, d sqldialect.Dialect, query, bucketID string, limit int) (string, []any) {
 	columns := `m.id, m.session_id, s.user_id, m.role, m.content, m.metadata, m.created_at`
+	where, scopeArgs := memoryPopulationFilter(ctx, d, "m.id", "m.session_id = ?", []any{bucketID})
+	if pop := memoryset.From(ctx); pop != nil && d.Kind() == sqldialect.SQLite && !core.BelowTrigramFloor(query) {
+		ranked, args := core.SQLiteScopedMemoryRanking(pop.JSON(), query)
+		return "SELECT " + columns + ", r.score FROM (" + ranked + ") r JOIN messages m ON m.rowid=r.rid JOIN sessions s ON s.id=m.session_id ORDER BY r.score,m.rowid", append(args, limit)
+	}
 
 	if d != nil && d.Kind() == sqldialect.Postgres {
 		cond, condArgs, _ := core.PostgresLexicalCondition("m.content", query)
@@ -1722,12 +1741,13 @@ func memoryLexicalQuery(d sqldialect.Dialect, query, bucketID string, limit int)
 
 		args := append([]any{}, rankArgs...)
 		args = append(args, condArgs...)
-		args = append(args, bucketID, limit)
+		args = append(args, scopeArgs...)
+		args = append(args, limit)
 		return `
 			SELECT ` + columns + `, ` + rank + ` as score
 			FROM messages m
 			JOIN sessions s ON s.id = m.session_id
-			WHERE ` + cond + ` AND m.session_id = ?
+			WHERE ` + cond + ` AND ` + where + `
 			ORDER BY score, m.id
 			LIMIT ?
 		`, args
@@ -1742,10 +1762,10 @@ func memoryLexicalQuery(d sqldialect.Dialect, query, bucketID string, limit int)
 			SELECT ` + columns + `, 0 as score
 			FROM messages m
 			JOIN sessions s ON s.id = m.session_id
-			WHERE m.content LIKE ? ESCAPE '\' AND m.session_id = ?
+			WHERE m.content LIKE ? ESCAPE '\' AND ` + where + `
 			ORDER BY m.id
 			LIMIT ?
-		`, []any{core.SubstringPattern(query), bucketID, limit}
+		`, append(append([]any{core.SubstringPattern(query)}, scopeArgs...), limit)
 	}
 
 	// CJK text needs the trigram companion index; see core.CJKAwareIndex.

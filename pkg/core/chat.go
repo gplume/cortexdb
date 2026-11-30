@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/liliang-cn/cortexdb/v2/internal/memoryset"
 	"sort"
 	"strings"
 	"time"
@@ -189,9 +190,13 @@ func (s *SQLiteStore) SearchChatHistoryScored(ctx context.Context, queryVec []fl
 		vector []float32
 		score  float64
 	}
-	candidates := make([]candidate, len(ids))
+	population := memoryset.From(ctx)
+	candidates := make([]candidate, 0, len(ids))
 	for i, id := range ids {
-		candidates[i] = candidate{id: id, vector: vectors[i], score: float64(float32(s.similarityFn(queryVec, vectors[i])))}
+		if population != nil && !population.Contains(id) {
+			continue
+		}
+		candidates = append(candidates, candidate{id: id, vector: vectors[i], score: float64(float32(s.similarityFn(queryVec, vectors[i])))})
 	}
 
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
