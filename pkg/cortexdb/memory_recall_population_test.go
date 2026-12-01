@@ -100,3 +100,45 @@ func TestRecallMemoryWithBlockedWriter(t *testing.T) {
 		t.Fatal(result, err)
 	}
 }
+
+func TestRecallQualifiesSemanticSeedsBeforeFusionAndPPR(t *testing.T) {
+	const query = "sapphire varnish"
+	values := fixedCosineEmbedder{"ordinary airplane": 0.599, "sapphire varnish recipe": 0.1}
+	for i := range 8 {
+		values[fmt.Sprintf("mineral pigment %d", i)] = 0.62 + float64(i)/100
+	}
+	db, err := Open(DefaultConfig(filepath.Join(t.TempDir(), "floor.db")), WithEmbedder(values))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for content := range values {
+		_, err := db.SaveMemory(t.Context(), MemorySaveRequest{MemoryID: content, Scope: MemoryScopeGlobal, Content: content, Entities: []ToolEntityInput{{Name: "private entity " + content, Type: "test"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{RetrievalModeAuto, RetrievalModePPR} {
+		r, err := db.RecallMemory(t.Context(), MemorySearchRequest{Query: query, Scope: MemoryScopeGlobal, RetrievalMode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Eligible != len(values) || len(r.Results) != 9 {
+			t.Fatalf("%s: %+v", mode, r)
+		}
+		for _, h := range r.Results {
+			switch h.Memory.Content {
+			case "ordinary airplane":
+				t.Fatalf("%s resurrected unqualified seed: %+v", mode, h)
+			case "sapphire varnish recipe":
+				if !slices.Contains(h.Via, memoryViaKeyword) || slices.Contains(h.Via, memoryViaSemantic) {
+					t.Fatal(h)
+				}
+			default:
+				if !slices.Contains(h.Via, memoryViaSemantic) {
+					t.Fatal(h)
+				}
+			}
+		}
+	}
+}

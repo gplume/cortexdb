@@ -24,29 +24,9 @@ import (
 	"github.com/liliang-cn/cortexdb/v2/pkg/sqldialect"
 )
 
-// DefaultMemorySemanticFloor is the cosine similarity below which a semantic
-// memory hit is noise. A vector search has a nearest neighbour to every query,
-// including queries the store holds nothing about; the floor is what lets it
-// answer "nothing relevant".
-//
-// Calibrated on embeddinggemma (768-dim) over two stores. A live one of ~2k
-// memories: unrelated probes (weather, cooking, novels) peaked at 0.263, the
-// weakest genuine hit scored 0.311. A 43-memory store built from five days of
-// a simulated user's chat: nine unrelated probes (weather, recipes, football,
-// Kubernetes…) topped out at 0.163–0.307 — "今天天气怎么样" reached 0.307 on a
-// note about New Zealand's winter roads — while twenty paraphrased questions
-// found their answer as the top hit at 0.342–0.677, and the noise trailing
-// genuine answers sat at 0.24–0.29. 0.28 let the 0.28–0.31 band through;
-// 0.31 drops it and keeps every genuine top hit seen. It also drops one
-// genuine second-best hit, at 0.282 — keyword search is what still finds such
-// a memory when it shares the words asked about.
-//
-// It is a floor for noise, not a relevance oracle: one unrelated probe scored
-// 0.331 against a store that held nothing on its subject, above the weakest
-// genuine top hit's neighbours, and no single number separates those. Another
-// embedding model has another scale; set the floor with
-// WithMemorySemanticFloor (CORTEXDB_MEMORY_SEMANTIC_FLOOR in the binaries).
-const DefaultMemorySemanticFloor = 0.31
+// DefaultMemorySemanticFloor qualifies a vector hit by its unboosted cosine
+// similarity before fusion or graph seeding. Other lanes qualify independently.
+const DefaultMemorySemanticFloor = 0.6
 
 // WithMemorySemanticFloor sets the cosine similarity below which semantic
 // memory hits are dropped. Keyword matches are never subject to it: a memory
@@ -66,29 +46,6 @@ func (db *DB) semanticFloor() float64 {
 		return DefaultMemorySemanticFloor
 	}
 	return db.memoryFloor
-}
-
-// bareKeywordFloorMargin raises the semantic floor for a one-word query.
-//
-// The embedding of a single word means little, and its nearest memories are
-// the shortest ones whatever the word is. On the shared brain (2,786
-// memories, embeddinggemma) the user's city, seven characters, and the user's
-// name cleared 0.31 for three of every four queries, and filled the results
-// of 48 of 60 one-word queries after the memories that contain the word.
-// Across those queries the two scored 0.39 at the median and 0.46 at the 90th
-// percentile, while a memory that does not contain the word but means it —
-// 在持美股 for the user's VOO and OKLO holdings, linting for a lint bug,
-// restriction for a hard constraint — scored 0.47–0.65. At floor + 0.16
-// (0.47) they reached 5 of the 60 and those 13 fills stayed. The margin is
-// added to the floor in force, so a floor set for another model moves it too.
-const bareKeywordFloorMargin = 0.16
-
-// memoryFloorFor is the semantic floor for this query.
-func (db *DB) memoryFloorFor(query string) float64 {
-	if isBareKeyword(query) {
-		return db.semanticFloor() + bareKeywordFloorMargin
-	}
-	return db.semanticFloor()
 }
 
 type memoryRow struct {
@@ -572,7 +529,7 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 				degraded = addDegraded(degraded, DegradedVectorSearchFailed)
 			} else {
 				now := time.Now().UTC()
-				floor := db.memoryFloorFor(resolution.Plan.Query)
+				floor := db.semanticFloor()
 				if ex != nil {
 					raw := make([]RecallCandidate, 0, min(len(scored), maxExplainCandidates))
 					for i, sm := range scored {

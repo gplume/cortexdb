@@ -826,6 +826,7 @@ func (db *DB) searchMemoryPPR(ctx context.Context, req MemorySearchRequest, reso
 	firstPlan.RetrievalMode = RetrievalModeAuto
 	firstPlan.EntityNames = nil
 	firstReq := req
+	firstReq.skipWalk = true
 	firstReq.TopK = pool
 	firstReq.EntityNames = nil
 	firstReq.RetrievalMode = RetrievalModeAuto
