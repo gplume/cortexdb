@@ -337,6 +337,8 @@ func (db *DB) SearchMemory(ctx context.Context, req MemorySearchRequest) (*Memor
 // RecallMemory ranks the current memories for a read-only consumer. It omits
 // supersession history and does not update recall counters on the returned rows.
 type RecallOptions struct {
+	// SemanticFloor overrides the database default for this recall, including its graph seeds.
+	SemanticFloor   *float64
 	IncludeProposed bool
 	IncludeHistory  bool
 	VectorSpace     string
@@ -354,7 +356,19 @@ func (db *DB) RecallMemory(ctx context.Context, req MemorySearchRequest, opts ..
 	if _, confined := callerScopeOf(ctx); confined && (opt.IncludeProposed || opt.IncludeHistory) {
 		return nil, fmt.Errorf("history requires an unconfined administrative reader")
 	}
-	return db.searchMemory(context.WithValue(ctx, memoryRecallKey{}, opt), req, false)
+	floor := db.semanticFloor()
+	if opt.SemanticFloor != nil {
+		floor = *opt.SemanticFloor
+	}
+	if math.IsNaN(floor) || floor < -1 || floor > 1 {
+		return nil, fmt.Errorf("semantic floor must be a cosine similarity between -1 and 1")
+	}
+	opt.SemanticFloor = &floor
+	response, err := db.searchMemory(context.WithValue(ctx, memoryRecallKey{}, opt), req, false)
+	if err == nil {
+		response.SemanticFloor = &floor
+	}
+	return response, err
 }
 
 // searchMemory is SearchMemory with the recall counters optional: the PPR
@@ -530,6 +544,9 @@ func (db *DB) searchMemory(ctx context.Context, req MemorySearchRequest, recordR
 			} else {
 				now := time.Now().UTC()
 				floor := db.semanticFloor()
+				if opt, ok := ctx.Value(memoryRecallKey{}).(RecallOptions); ok && opt.SemanticFloor != nil {
+					floor = *opt.SemanticFloor
+				}
 				if ex != nil {
 					raw := make([]RecallCandidate, 0, min(len(scored), maxExplainCandidates))
 					for i, sm := range scored {

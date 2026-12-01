@@ -423,11 +423,12 @@ type MemorySearchHit struct {
 
 // MemorySearchResponse contains retrieved memories.
 type MemorySearchResponse struct {
-	Eligible int               `json:"eligible,omitempty"`
-	Query    string            `json:"query"`
-	Plan     RetrievalPlan     `json:"plan"`
-	Decision RetrievalDecision `json:"decision"`
-	Results  []MemorySearchHit `json:"results"`
+	SemanticFloor *float64          `json:"semantic_floor,omitempty"`
+	Eligible      int               `json:"eligible,omitempty"`
+	Query         string            `json:"query"`
+	Plan          RetrievalPlan     `json:"plan"`
+	Decision      RetrievalDecision `json:"decision"`
+	Results       []MemorySearchHit `json:"results"`
 	// GraphEntities are the entities the graph walk ranked highest, best
 	// first (see KnowledgeSearchResponse.GraphEntities).
 	GraphEntities []string `json:"graph_entities,omitempty"`

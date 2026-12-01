@@ -123,6 +123,18 @@ func TestRecallQualifiesSemanticSeedsBeforeFusionAndPPR(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if r.SemanticFloor == nil || *r.SemanticFloor != 0.6 {
+			t.Fatal(r.SemanticFloor)
+		}
+		floor := 0.55
+		lower, err := db.RecallMemory(t.Context(), MemorySearchRequest{Query: query, Scope: MemoryScopeGlobal, RetrievalMode: mode}, RecallOptions{SemanticFloor: &floor})
+		if err != nil || lower.SemanticFloor == nil || *lower.SemanticFloor != 0.55 || len(lower.Results) != 10 {
+			t.Fatal(lower, err)
+		}
+		again, err := db.RecallMemory(t.Context(), MemorySearchRequest{Query: query, Scope: MemoryScopeGlobal, RetrievalMode: mode})
+		if err != nil || len(again.Results) != 9 || *again.SemanticFloor != 0.6 {
+			t.Fatal(again, err)
+		}
 		if r.Eligible != len(values) || len(r.Results) != 9 {
 			t.Fatalf("%s: %+v", mode, r)
 		}
